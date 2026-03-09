@@ -1,0 +1,80 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+@theme {
+  --color-fc-orange: #FF6600;
+  --color-fc-orange-hover: #E05500;
+  --color-fc-black: #111111;
+  --color-fc-grey: #555555;
+  --color-fc-border: #E5E5E5;
+  --color-fc-input: #F9F9F9;
+  --color-fc-ai-bg: #F4F4F4;
+  --color-fc-ai-orange-light: #FFF0E5;
+}
+
+:root {
+  --background: #ffffff;
+  --foreground: #111111;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Hide number input spinners */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* Ensure AI markdown responses have proper spacing */
+.ai-response p {
+  margin-bottom: 1.25rem;
+  line-height: 1.75;
+}
+
+.ai-response p:last-child {
+  margin-bottom: 0;
+}
+
+.ai-response ul,
+.ai-response ol {
+  margin: 0.75rem 0;
+  padding-left: 1.5rem;
+}
+
+.ai-response li {
+  margin: 0.4rem 0;
+  line-height: 1.65;
+}
+
+.ai-response strong {
+  color: #111111;
+}
+
+.ai-response h1,
+.ai-response h2,
+.ai-response h3 {
+  margin-top: 1rem;
+  margin-bottom: 0.5rem;
+  font-weight: 700;
+}
