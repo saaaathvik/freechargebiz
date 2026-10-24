@@ -1,9 +1,12 @@
 import json
 import re
-from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import Dict, List, Optional, Any
-from groq import Groq
+import threading
+import time
+from collections import OrderedDict, deque
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
+from typing import Deque, Dict, List, Optional, Any
+from groq import Groq, APIStatusError, RateLimitError
 from dotenv import load_dotenv
 import os
 
@@ -18,49 +21,130 @@ app = FastAPI()
 
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
+# Groq retires models periodically (llama-3.3-70b-versatile was removed),
+# so the model is configurable without a code change.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+# Only reasoning models accept reasoning_effort; other models reject it.
+MODEL_OPTIONS: Dict[str, Any] = (
+    {"reasoning_effort": "low"} if GROQ_MODEL.startswith("openai/gpt-oss") else {}
+)
+
 
 # -----------------------------
 # Data Models
 # -----------------------------
 
 
+# All fields are optional so users can skip onboarding and chat directly.
+
+
 class UserProfile(BaseModel):
-    age: int
-    annual_income: int
-    monthly_savings: int
-    risk_tolerance: str
-    investment_goal: str
-    investment_horizon: int
-    knowledge_level: str
-    financial_concerns: str
+    age: Optional[int] = None
+    annual_income: Optional[int] = None
+    monthly_savings: Optional[int] = None
+    risk_tolerance: Optional[str] = None
+    investment_goal: Optional[str] = None
+    investment_horizon: Optional[int] = None
+    knowledge_level: Optional[str] = None
+    financial_concerns: Optional[str] = None
 
 
 class Portfolio(BaseModel):
-    stocks: int
-    mutual_funds: int
-    fixed_deposits: int
-    cash: int
-    crypto: int
+    stocks: int = 0
+    mutual_funds: int = 0
+    fixed_deposits: int = 0
+    cash: int = 0
+    crypto: int = 0
 
 
 class ChatRequest(BaseModel):
-    session_id: str
-    profile: UserProfile
-    portfolio: Portfolio
-    message: str
+    session_id: str = Field(min_length=1, max_length=100)
+    profile: Optional[UserProfile] = None
+    portfolio: Optional[Portfolio] = None
+    message: str = Field(min_length=1, max_length=2000)
 
 
 class ChatResponse(BaseModel):
     reply: str
     session_id: str
     chart: Optional[Dict[str, Any]] = None
+    follow_ups: List[str] = []
 
 
 # -----------------------------
 # In-memory chat sessions
 # -----------------------------
 
-chat_sessions: Dict[str, List[Dict]] = {}
+MAX_SESSIONS = 500
+MAX_HISTORY_MESSAGES = 20  # last 10 user/assistant turns
+
+chat_sessions: "OrderedDict[str, List[Dict]]" = OrderedDict()
+
+
+# -----------------------------
+# Rate limiting
+# -----------------------------
+
+# Sliding-window limits kept in memory (the backend runs as a single instance).
+CLIENT_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+GLOBAL_LIMIT = int(os.getenv("GLOBAL_RATE_LIMIT_PER_MINUTE", "60"))
+WINDOW_SECONDS = 60
+
+request_log: Dict[str, Deque[float]] = {}
+
+# /chat is a sync endpoint, so requests run in a thread pool and share this state.
+state_lock = threading.Lock()
+
+
+def client_key(request: Request) -> str:
+    """
+    Requests reach us through the Vercel proxy and Render's load balancer, so
+    request.client.host is a proxy IP. The first X-Forwarded-For entry is the
+    original client.
+    """
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate_limits(buckets: List[tuple]) -> None:
+    """
+    Checks every (key, limit) bucket and records the request only if all of
+    them pass, so rejected requests from one client don't use up the
+    global quota for everyone else.
+    """
+    with state_lock:
+        now = time.monotonic()
+        windows = []
+        for key, limit in buckets:
+            window = request_log.setdefault(key, deque())
+            while window and now - window[0] > WINDOW_SECONDS:
+                window.popleft()
+            if len(window) >= limit:
+                retry_after = int(WINDOW_SECONDS - (now - window[0])) + 1
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many requests. Please wait a moment and try again.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            windows.append(window)
+        for window in windows:
+            window.append(now)
+
+        # Drop idle keys so the log doesn't grow forever.
+        if len(request_log) > 5000:
+            for k in [k for k, v in request_log.items() if not v or now - v[-1] > WINDOW_SECONDS]:
+                del request_log[k]
+
+
+def enforce_rate_limits(request: Request, session_id: str) -> None:
+    check_rate_limits([
+        (f"ip:{client_key(request)}", CLIENT_LIMIT),
+        (f"session:{session_id}", CLIENT_LIMIT),
+        ("global", GLOBAL_LIMIT),
+    ])
 
 
 # -----------------------------
@@ -98,7 +182,8 @@ def parse_llm_response(raw: str) -> Dict[str, Any]:
     try:
         parsed = json.loads(cleaned)
         reply = _clean_reply(parsed.get("reply", raw), parsed.get("chart"))
-        return {"reply": reply, "chart": parsed.get("chart", None)}
+        return {"reply": reply, "chart": parsed.get("chart", None),
+                "follow_ups": _clean_follow_ups(parsed.get("follow_ups"))}
     except (json.JSONDecodeError, ValueError):
         pass
 
@@ -107,7 +192,8 @@ def parse_llm_response(raw: str) -> Dict[str, Any]:
         fixed = _escape_newlines_in_strings(cleaned)
         parsed = json.loads(fixed)
         reply = _clean_reply(parsed.get("reply", raw), parsed.get("chart"))
-        return {"reply": reply, "chart": parsed.get("chart", None)}
+        return {"reply": reply, "chart": parsed.get("chart", None),
+                "follow_ups": _clean_follow_ups(parsed.get("follow_ups"))}
     except (json.JSONDecodeError, ValueError):
         pass
 
@@ -115,10 +201,28 @@ def parse_llm_response(raw: str) -> Dict[str, Any]:
     chart = _extract_inline_chart(raw)
     if chart:
         reply = _clean_reply(raw, chart)
-        return {"reply": reply, "chart": chart}
+        return {"reply": reply, "chart": chart, "follow_ups": []}
 
     # --- Fallback: return raw text with no chart ---
-    return {"reply": raw, "chart": None}
+    return {"reply": raw, "chart": None, "follow_ups": []}
+
+
+# Follow-up chips must fit on one row in the chat input area, so longer
+# suggestions are dropped (never truncated, since a click sends the text as-is).
+MAX_FOLLOW_UP_CHARS = 36
+
+
+def _clean_follow_ups(value: Any) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    cleaned: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        text = " ".join(item.split())
+        if 0 < len(text) <= MAX_FOLLOW_UP_CHARS and text.lower() not in {c.lower() for c in cleaned}:
+            cleaned.append(text)
+    return cleaned[:3]
 
 
 def _escape_newlines_in_strings(text: str) -> str:
@@ -249,7 +353,23 @@ def _extract_inline_chart(text: str) -> Optional[Dict[str, Any]]:
 # -----------------------------
 
 
-def build_user_context(profile: UserProfile, portfolio: Portfolio):
+def _fmt(value: Any, prefix: str = "", suffix: str = "") -> str:
+    if value is None or value == "":
+        return "Not provided"
+    return f"{prefix}{value}{suffix}"
+
+
+def build_user_context(profile: Optional[UserProfile], portfolio: Optional[Portfolio]):
+    if profile is None:
+        return """
+User Profile
+
+The user skipped onboarding, so no profile or portfolio details are available.
+Do not assume any personal figures. Use realistic, clearly illustrative example
+values for charts, and invite the user to share details if it would help.
+"""
+
+    portfolio = portfolio or Portfolio()
     total_investments = (
         portfolio.stocks
         + portfolio.mutual_funds
@@ -261,16 +381,16 @@ def build_user_context(profile: UserProfile, portfolio: Portfolio):
     return f"""
 User Profile
 
-Age: {profile.age}
-Annual Income: ₹{profile.annual_income}
-Monthly Savings: ₹{profile.monthly_savings}
+Age: {_fmt(profile.age)}
+Annual Income: {_fmt(profile.annual_income, "₹")}
+Monthly Savings: {_fmt(profile.monthly_savings, "₹")}
 
-Risk Tolerance: {profile.risk_tolerance}
-Investment Goal: {profile.investment_goal}
-Investment Horizon: {profile.investment_horizon} years
+Risk Tolerance: {_fmt(profile.risk_tolerance)}
+Investment Goal: {_fmt(profile.investment_goal)}
+Investment Horizon: {_fmt(profile.investment_horizon, suffix=" years")}
 
-Financial Knowledge Level: {profile.knowledge_level}
-Primary Financial Concern: {profile.financial_concerns}
+Financial Knowledge Level: {_fmt(profile.knowledge_level)}
+Primary Financial Concern: {_fmt(profile.financial_concerns)}
 
 Portfolio Breakdown
 
@@ -492,8 +612,19 @@ You must ALWAYS respond in valid JSON. No text outside the JSON block.
 
 {
   "reply": "your full text response here",
-  "chart": null
+  "chart": null,
+  "follow_ups": ["short question 1", "short question 2", "short question 3"]
 }
+
+Follow-up questions:
+- Always include exactly 3 follow_ups the user might want to ask next.
+- Write them in the USER'S voice, as if the user is typing them
+  (e.g. "How does an SIP work?", "Show my portfolio allocation"),
+  never as offers from you (not "Would you like to know...?").
+- Each must be 30 characters or fewer, including spaces and punctuation.
+- Keep them related to the conversation and within finance. Never name
+  specific stocks, funds, or products.
+- Do not mention or repeat the follow-up questions inside "reply".
 
 If the user's message involves compounding, SIP growth, portfolio allocation,
 or investment comparisons, populate the chart field using one of these types:
@@ -568,13 +699,17 @@ If the user explicitly requests a chart or visualization:
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     session_id = req.session_id
+    enforce_rate_limits(request, session_id)
 
-    if session_id not in chat_sessions:
-        chat_sessions[session_id] = []
-
-    history = chat_sessions[session_id]
+    with state_lock:
+        if session_id not in chat_sessions:
+            chat_sessions[session_id] = []
+            if len(chat_sessions) > MAX_SESSIONS:
+                chat_sessions.popitem(last=False)
+        chat_sessions.move_to_end(session_id)
+        history = list(chat_sessions[session_id])
 
     user_context = build_user_context(req.profile, req.portfolio)
 
@@ -593,26 +728,50 @@ async def chat(req: ChatRequest):
             }
         )
 
-    messages.extend(history)
+    messages.extend(history[-MAX_HISTORY_MESSAGES:])
 
     messages.append({"role": "user", "content": req.message})
 
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=messages,
-        temperature=0.5,
-        response_format={"type": "json_object"}
-    )
+    try:
+        response = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            temperature=0.5,
+            response_format={"type": "json_object"},
+            **MODEL_OPTIONS,
+        )
+    except RateLimitError:
+        raise HTTPException(
+            status_code=429,
+            detail="The AI service is busy right now. Please try again in a minute.",
+        )
+    except APIStatusError as e:
+        print(f"Groq API error {e.status_code}: {e.message}")
+        raise HTTPException(
+            status_code=503,
+            detail="The AI service is unavailable right now. Please try again later.",
+        )
+    except Exception as e:
+        print(f"Groq request failed: {e!r}")
+        raise HTTPException(
+            status_code=503,
+            detail="The AI service is unavailable right now. Please try again later.",
+        )
 
     raw_reply = response.choices[0].message.content
     parsed = parse_llm_response(raw_reply)
 
-    history.append({"role": "user", "content": req.message})
-    history.append({"role": "assistant", "content": parsed["reply"]})
+    with state_lock:
+        # The session may have been reset or evicted while waiting on the model.
+        stored = chat_sessions.setdefault(session_id, [])
+        stored.append({"role": "user", "content": req.message})
+        stored.append({"role": "assistant", "content": parsed["reply"]})
+        del stored[:-MAX_HISTORY_MESSAGES]
 
     return {
         "reply": parsed["reply"],
         "chart": parsed["chart"],
+        "follow_ups": parsed["follow_ups"],
         "session_id": session_id,
     }
 
@@ -623,9 +782,10 @@ async def chat(req: ChatRequest):
 
 
 @app.post("/reset")
-async def reset(session_id: str):
-    if session_id in chat_sessions:
-        del chat_sessions[session_id]
+async def reset(session_id: str, request: Request):
+    check_rate_limits([(f"reset:{client_key(request)}", CLIENT_LIMIT)])
+    with state_lock:
+        chat_sessions.pop(session_id, None)
 
     return {"status": "session reset"}
 

@@ -8,9 +8,10 @@ import {
 } from "recharts";
 
 const COLORS = ["#FF6600", "#FF8C42", "#4287f5", "#E05500", "#8a2be2"];
+const DRAW_DURATION_MS = 1200;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function CompoundingChart({ chart }: { chart: any }) {
+function CompoundingChart({ chart, animate }: { chart: any; animate: boolean }) {
     const { monthly_investment, annual_return_percent, years } = chart;
     const monthlyRate = annual_return_percent / 100 / 12;
 
@@ -29,7 +30,7 @@ function CompoundingChart({ chart }: { chart: any }) {
     }
 
     return (
-        <div className="my-4 p-4 bg-fc-input rounded-2xl border border-fc-border">
+        <div className={`my-4 p-4 bg-fc-input rounded-2xl border border-fc-border ${animate ? "animate-[fadeInUp_0.3s_ease-out_forwards]" : ""}`}>
             <h4 className="text-sm font-semibold text-fc-black mb-3">
                 Compounding Growth — ₹{monthly_investment.toLocaleString("en-IN")}/month @ {annual_return_percent}% p.a.
             </h4>
@@ -40,8 +41,8 @@ function CompoundingChart({ chart }: { chart: any }) {
                     <YAxis tickFormatter={(v: number) => `₹${(v / 1000).toFixed(0)}k`} tick={{ fontSize: 11 }} />
                     <Tooltip formatter={(v) => `₹${Number(v).toLocaleString("en-IN")}`} />
                     <Legend wrapperStyle={{ fontSize: 12 }} />
-                    <Line type="monotone" dataKey="value" name="Portfolio Value" stroke="#FF6600" strokeWidth={2} dot={false} />
-                    <Line type="monotone" dataKey="invested" name="Amount Invested" stroke="#4287f5" strokeWidth={2} dot={false} strokeDasharray="5 5" />
+                    <Line type="monotone" dataKey="value" name="Portfolio Value" stroke="#FF6600" strokeWidth={2} dot={false} isAnimationActive={animate} animationBegin={0} animationDuration={DRAW_DURATION_MS} />
+                    <Line type="monotone" dataKey="invested" name="Amount Invested" stroke="#4287f5" strokeWidth={2} dot={false} strokeDasharray="5 5" isAnimationActive={animate} animationBegin={0} animationDuration={DRAW_DURATION_MS} />
                 </LineChart>
             </ResponsiveContainer>
         </div>
@@ -49,7 +50,7 @@ function CompoundingChart({ chart }: { chart: any }) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function AllocationChart({ chart }: { chart: any }) {
+function AllocationChart({ chart, animate }: { chart: any; animate: boolean }) {
     const data = chart.labels
         .map((label: string, i: number) => ({
             name: label,
@@ -58,11 +59,11 @@ function AllocationChart({ chart }: { chart: any }) {
         .filter((d: { name: string; value: number }) => d.value > 0);
 
     return (
-        <div className="my-4 p-4 bg-fc-input rounded-2xl border border-fc-border">
+        <div className={`my-4 p-4 bg-fc-input rounded-2xl border border-fc-border ${animate ? "animate-[fadeInUp_0.3s_ease-out_forwards]" : ""}`}>
             <h4 className="text-sm font-semibold text-fc-black mb-3">Portfolio Allocation</h4>
             <ResponsiveContainer width="100%" height={280}>
                 <PieChart>
-                    <Pie data={data} dataKey="value" nameKey="name" outerRadius={90} label={{ fontSize: 11 }}>
+                    <Pie data={data} dataKey="value" nameKey="name" outerRadius={90} label={{ fontSize: 11 }} isAnimationActive={animate} animationBegin={0} animationDuration={DRAW_DURATION_MS}>
                         {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
                         {data.map((_: any, i: number) => (
                             <Cell key={i} fill={COLORS[i % COLORS.length]} />
@@ -77,7 +78,7 @@ function AllocationChart({ chart }: { chart: any }) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function ComparisonChart({ chart }: { chart: any }) {
+function ComparisonChart({ chart, animate }: { chart: any; animate: boolean }) {
     const { monthly_investment, years, options } = chart;
 
     const data: Record<string, string | number>[] = [];
@@ -95,7 +96,7 @@ function ComparisonChart({ chart }: { chart: any }) {
     }
 
     return (
-        <div className="my-4 p-4 bg-fc-input rounded-2xl border border-fc-border">
+        <div className={`my-4 p-4 bg-fc-input rounded-2xl border border-fc-border ${animate ? "animate-[fadeInUp_0.3s_ease-out_forwards]" : ""}`}>
             <h4 className="text-sm font-semibold text-fc-black mb-3">
                 Investment Comparison — ₹{monthly_investment.toLocaleString("en-IN")}/month over {years} years
             </h4>
@@ -108,7 +109,7 @@ function ComparisonChart({ chart }: { chart: any }) {
                     <Legend wrapperStyle={{ fontSize: 12 }} />
                     {options.map(({ label }: { label: string }, i: number) => (
                         <Line key={label} type="monotone" dataKey={label}
-                            stroke={COLORS[i % COLORS.length]} strokeWidth={2} dot={false} />
+                            stroke={COLORS[i % COLORS.length]} strokeWidth={2} dot={false} isAnimationActive={animate} animationBegin={0} animationDuration={DRAW_DURATION_MS} />
                     ))}
                 </LineChart>
             </ResponsiveContainer>
@@ -116,11 +117,15 @@ function ComparisonChart({ chart }: { chart: any }) {
     );
 }
 
+// Memoized: the parent re-renders on every typing frame, and new chart data
+// on each render would restart Recharts' draw animation.
+export default React.memo(ChartRenderer);
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export default function ChartRenderer({ chart }: { chart: any }) {
+function ChartRenderer({ chart, animate = false }: { chart: any; animate?: boolean }) {
     if (!chart) return null;
-    if (chart.type === "compounding") return <CompoundingChart chart={chart} />;
-    if (chart.type === "allocation") return <AllocationChart chart={chart} />;
-    if (chart.type === "comparison") return <ComparisonChart chart={chart} />;
+    if (chart.type === "compounding") return <CompoundingChart chart={chart} animate={animate} />;
+    if (chart.type === "allocation") return <AllocationChart chart={chart} animate={animate} />;
+    if (chart.type === "comparison") return <ComparisonChart chart={chart} animate={animate} />;
     return null;
 }

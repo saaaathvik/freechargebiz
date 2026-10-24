@@ -7,8 +7,9 @@ import InputField from "@/components/InputField";
 import SelectField from "@/components/SelectField";
 import SliderField from "@/components/SliderField";
 import Navbar from "@/components/Navbar";
+import SkipToChatButton from "@/components/SkipToChatButton";
 import { UserProfile, Portfolio } from "@/lib/types";
-import { saveOnboardingData, saveSessionId } from "@/lib/store";
+import { saveOnboardingData, ensureSessionId, getOnboardingData, getSessionId } from "@/lib/store";
 
 export default function OnboardingPage() {
     const router = useRouter();
@@ -45,8 +46,34 @@ export default function OnboardingPage() {
         crypto: "",
     });
     const [errors, setErrors] = useState<{ [key: string]: string }>({});
+    // True when the user came back from the chat to edit their details.
+    const [isEditing, setIsEditing] = useState(false);
 
     const containerRef = useRef<HTMLDivElement>(null);
+
+    // Prefill from sessionStorage after mount (not in initial state) to avoid a hydration mismatch.
+    useEffect(() => {
+        if (!getSessionId()) return;
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- sessionStorage is only readable after mount
+        setIsEditing(true);
+        const saved = getOnboardingData();
+        if (saved.profile) {
+            setProfile({
+                age: saved.profile.age,
+                annual_income: saved.profile.annual_income,
+                monthly_savings: saved.profile.monthly_savings,
+                risk_tolerance: saved.profile.risk_tolerance,
+                investment_goal: saved.profile.investment_goal,
+                investment_horizon: saved.profile.investment_horizon,
+                knowledge_level: saved.profile.knowledge_level,
+            });
+        }
+        if (saved.portfolio) {
+            setPortfolio(saved.portfolio);
+            setNoInvestments(Object.values(saved.portfolio).every((v) => !Number(v)));
+        }
+        if (saved.profile) setStep(6);
+    }, []);
 
     useEffect(() => {
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -120,10 +147,7 @@ export default function OnboardingPage() {
             crypto: Number(portfolio.crypto) || 0,
         };
         saveOnboardingData(finalProfile, finalPortfolio);
-        const uuid = typeof crypto !== "undefined" && crypto.randomUUID
-            ? crypto.randomUUID()
-            : Math.random().toString(36).substring(2, 15);
-        saveSessionId(uuid);
+        ensureSessionId();
         router.push("/chat");
     };
 
@@ -148,7 +172,21 @@ export default function OnboardingPage() {
             <Navbar />
 
             {/* Progress bar - sticky below navbar */}
-            <div className="shrink-0 bg-white py-3 px-4 max-w-2xl mx-auto w-full border-b border-fc-border/30 mt-4">
+            <div className="relative shrink-0 bg-white py-3 px-4 max-w-2xl mx-auto w-full border-b border-fc-border/30 mt-4">
+                {isEditing ? (
+                    <button
+                        type="button"
+                        onClick={() => router.push("/chat")}
+                        className="absolute right-4 top-3 text-xs text-fc-grey font-medium hover:text-fc-orange transition-colors"
+                    >
+                        ← Back to chat
+                    </button>
+                ) : (
+                    <SkipToChatButton
+                        label="Skip to chat →"
+                        className="absolute right-4 top-3 text-xs text-fc-grey font-medium hover:text-fc-orange transition-colors"
+                    />
+                )}
                 <StepIndicator
                     currentStep={step}
                     totalSteps={totalSteps}
@@ -341,21 +379,21 @@ export default function OnboardingPage() {
 
                                 <div className="space-y-3">
                                     <div className="bg-white border text-sm border-fc-border border-t-2 border-t-fc-orange rounded-xl p-3 shadow-sm">
-                                        <h3 className="font-bold text-sm text-fc-black mb-1.5">Personal Information</h3>
+                                        <div className="flex justify-between items-center mb-1.5"><h3 className="font-bold text-sm text-fc-black">Personal Information</h3><button type="button" onClick={() => setStep(1)} className="text-xs font-semibold text-fc-orange hover:text-fc-orange-hover">Edit</button></div>
                                         <div className="flex justify-between py-0.5 border-b border-fc-border/50"><span className="text-fc-grey text-xs">Age</span><span className="font-medium text-fc-black text-xs">{profile.age || 0}</span></div>
                                         <div className="flex justify-between py-0.5 border-b border-fc-border/50"><span className="text-fc-grey text-xs">Annual Income</span><span className="font-medium text-fc-black text-xs">₹{Number(profile.annual_income || 0).toLocaleString("en-IN")}</span></div>
                                         <div className="flex justify-between py-0.5"><span className="text-fc-grey text-xs">Monthly Savings</span><span className="font-medium text-fc-black text-xs">₹{Number(profile.monthly_savings || 0).toLocaleString("en-IN")}</span></div>
                                     </div>
 
                                     <div className="bg-white border text-sm border-fc-border border-t-2 border-t-fc-orange rounded-xl p-3 shadow-sm">
-                                        <h3 className="font-bold text-sm text-fc-black mb-1.5">Investment Style</h3>
+                                        <div className="flex justify-between items-center mb-1.5"><h3 className="font-bold text-sm text-fc-black">Investment Style</h3><button type="button" onClick={() => setStep(2)} className="text-xs font-semibold text-fc-orange hover:text-fc-orange-hover">Edit</button></div>
                                         <div className="flex justify-between py-0.5 border-b border-fc-border/50"><span className="text-fc-grey text-xs">Risk Tolerance</span><span className="font-medium text-fc-black text-xs">{profile.risk_tolerance}</span></div>
                                         <div className="flex justify-between py-0.5 border-b border-fc-border/50"><span className="text-fc-grey text-xs">Investment Goal</span><span className="font-medium text-fc-black text-xs">{profile.investment_goal}</span></div>
                                         <div className="flex justify-between py-0.5"><span className="text-fc-grey text-xs">Horizon</span><span className="font-medium text-fc-black text-xs">{profile.investment_horizon} years</span></div>
                                     </div>
 
                                     <div className="bg-white border text-sm border-fc-border border-t-2 border-t-fc-orange rounded-xl p-3 shadow-sm">
-                                        <h3 className="font-bold text-sm text-fc-black mb-1.5">Knowledge & Portfolio</h3>
+                                        <div className="flex justify-between items-center mb-1.5"><h3 className="font-bold text-sm text-fc-black">Knowledge & Portfolio</h3><button type="button" onClick={() => setStep(4)} className="text-xs font-semibold text-fc-orange hover:text-fc-orange-hover">Edit</button></div>
                                         <div className="flex justify-between py-0.5 border-b border-fc-border/50"><span className="text-fc-grey text-xs">Knowledge Level</span><span className="font-medium text-fc-black text-xs">{profile.knowledge_level}</span></div>
                                         <div className="flex justify-between py-0.5"><span className="text-fc-grey text-xs">Total Portfolio</span><span className="font-bold text-fc-orange text-xs">₹{totalPortfolioValue.toLocaleString("en-IN")}</span></div>
                                     </div>
@@ -394,7 +432,7 @@ export default function OnboardingPage() {
                             onClick={handleComplete}
                             className="px-6 py-2.5 bg-fc-orange text-white font-bold text-sm rounded-full hover:bg-fc-orange-hover hover:scale-105 transition-all duration-200 flex-1 sm:flex-none sm:w-auto shadow-sm"
                         >
-                            Let&apos;s Chat →
+                            {isEditing ? "Save & Return to Chat →" : <>Let&apos;s Chat →</>}
                         </button>
                     )}
                 </div>

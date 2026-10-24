@@ -11,7 +11,7 @@ export default function LandingPage() {
           {/* Badge */}
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-fc-ai-orange-light text-fc-orange text-xs font-semibold mb-6">
             <span className="text-sm leading-none">✦</span>
-            Powered by Llama 3
+            Powered by GPT-OSS 120B
           </div>
 
           {/* Hero Heading */}

@@ -19,7 +19,8 @@ export interface Portfolio {
 
 export interface ChatRequest {
     session_id: string;
-    profile: UserProfile;
-    portfolio: Portfolio;
+    // null when the user skipped onboarding
+    profile: UserProfile | null;
+    portfolio: Portfolio | null;
     message: string;
 }

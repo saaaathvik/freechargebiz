@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
+import { API_URL, forwardedHeaders, readJson } from "@/lib/backend";
 
 export async function POST(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const session_id = searchParams.get("session_id") || "";
-    const API_URL = process.env.NEXT_PUBLIC_API_URL || "https://freechargebiz-backend.onrender.com";
-    const res = await fetch(`${API_URL}/reset?session_id=${session_id}`, {
-        method: "POST",
-    });
-    const data = await res.json();
-    return NextResponse.json(data);
+    try {
+        const res = await fetch(`${API_URL}/reset?session_id=${encodeURIComponent(session_id)}`, {
+            method: "POST",
+            headers: forwardedHeaders(request),
+        });
+        const data = await readJson(res);
+        return NextResponse.json(data, { status: res.status });
+    } catch {
+        return NextResponse.json({ detail: "Unable to reach the server." }, { status: 503 });
+    }
 }

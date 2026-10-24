@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
+import BackendStatusModal from "@/components/BackendStatusModal";
 
 const inter = Inter({
   variable: "--font-inter",
@@ -23,6 +24,7 @@ export default function RootLayout({
         className={`${inter.variable} font-sans antialiased text-fc-black bg-white text-lg leading-relaxed`}
       >
         {children}
+        <BackendStatusModal />
       </body>
     </html>
   );

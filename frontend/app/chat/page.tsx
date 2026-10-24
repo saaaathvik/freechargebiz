@@ -5,8 +5,8 @@ import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import ChatBubble from "@/components/ChatBubble";
 import TypingIndicator from "@/components/TypingIndicator";
-import { getOnboardingData, getSessionId } from "@/lib/store";
-import { sendMessage, resetSession } from "@/lib/api";
+import { getOnboardingData, getSessionId, hasSkippedOnboarding, getMessages, saveMessages } from "@/lib/store";
+import { sendMessage, resetSession, ApiError } from "@/lib/api";
 import { UserProfile, Portfolio } from "@/lib/types";
 import { PieChart, Pie, Cell, Tooltip as RechartsTooltip, ResponsiveContainer } from "recharts";
 
@@ -17,6 +17,7 @@ interface Message {
     animate?: boolean;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     chart?: any;
+    followUps?: string[];
 }
 
 export default function ChatPage() {
@@ -24,11 +25,14 @@ export default function ChatPage() {
     const [profile, setProfile] = useState<UserProfile | null>(null);
     const [portfolio, setPortfolio] = useState<Portfolio | null>(null);
     const [sessionId, setSessionId] = useState<string>("");
+    const [ready, setReady] = useState(false);
 
     const [messages, setMessages] = useState<Message[]>([]);
     const [inputValue, setInputValue] = useState("");
     const [isTyping, setIsTyping] = useState(false);
     const [hasStarted, setHasStarted] = useState(false);
+    // Follow-up chips appear once the latest reply has finished typing.
+    const [followUpsReady, setFollowUpsReady] = useState(false);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -36,7 +40,7 @@ export default function ChatPage() {
         const id = getSessionId();
         const data = getOnboardingData();
 
-        if (!id || Object.keys(data.profile).length === 0) {
+        if (!id || (!data.profile && !hasSkippedOnboarding())) {
             router.push("/onboarding");
             return;
         }
@@ -45,26 +49,41 @@ export default function ChatPage() {
         setProfile(data.profile);
         setPortfolio(data.portfolio);
 
-        setMessages([
-            {
-                id: "msg-0",
-                isUser: false,
-                content: "Hello! I'm your AI Wealth Coach. I've reviewed your profile and I'm ready to help you understand financial concepts better. What would you like to explore today?",
-                animate: true,
-            }
-        ]);
+        // Restore the conversation when returning from editing the profile.
+        const saved = getMessages<Message>();
+        if (saved.length > 0) {
+            setMessages(saved.map((m) => ({ ...m, animate: false })));
+            setHasStarted(saved.some((m) => m.isUser));
+            setFollowUpsReady(true);
+        } else {
+            setMessages([
+                {
+                    id: "msg-0",
+                    isUser: false,
+                    content: data.profile
+                        ? "Hello! I'm your AI Wealth Coach. I've reviewed your profile and I'm ready to help you understand financial concepts better. What would you like to explore today?"
+                        : "Hello! I'm your AI Wealth Coach. Ask me anything about investing or personal finance. If you'd like answers tailored to your situation, tap \"Edit Profile\" to add your details anytime.",
+                    animate: true,
+                }
+            ]);
+        }
+        setReady(true);
     }, [router]);
 
     useEffect(() => {
-        if (messagesEndRef.current) {
-            messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
-        }
+        if (ready) saveMessages(messages);
+    }, [messages, ready]);
+
+    useEffect(() => {
+        // Scroll when a message is added; the reply then types out without auto-scrolling.
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [messages, isTyping]);
 
     const handleSend = async (text: string) => {
-        if (!text.trim() || isTyping || !profile || !portfolio) return;
+        if (!text.trim() || isTyping || !ready) return;
 
         setHasStarted(true);
+        setFollowUpsReady(false);
         const userMsg: Message = {
             id: `msg-${Date.now()}`,
             isUser: true,
@@ -76,7 +95,7 @@ export default function ChatPage() {
         setIsTyping(true);
 
         try {
-            const { reply, chart } = await sendMessage({
+            const { reply, chart, followUps } = await sendMessage({
                 session_id: sessionId,
                 profile,
                 portfolio,
@@ -89,13 +108,20 @@ export default function ChatPage() {
                 content: reply,
                 animate: true,
                 chart: chart,
+                followUps,
             };
             setMessages((prev) => [...prev, aiMsg]);
-        } catch {
+        } catch (e) {
+            let content = "Sorry, I'm having trouble connecting right now. Please try again later.";
+            if (e instanceof ApiError && e.status === 429) {
+                content = e.message;
+            } else if (e instanceof ApiError && (e.status === 502 || e.status === 503 || e.status === 504)) {
+                content = "The server is still waking up or temporarily unavailable. Please try again in a few seconds.";
+            }
             const errorMsg: Message = {
                 id: `msg-${Date.now() + 1}`,
                 isUser: false,
-                content: "Sorry, I'm having trouble connecting right now. Please try again later.",
+                content,
                 animate: true,
             };
             setMessages((prev) => [...prev, errorMsg]);
@@ -142,7 +168,11 @@ export default function ChatPage() {
         router.push("/");
     };
 
-    if (!profile || !portfolio) {
+    const handleEditProfile = () => {
+        router.push("/onboarding");
+    };
+
+    if (!ready) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-white">
                 <div className="w-10 h-10 border-4 border-fc-orange border-t-transparent rounded-full animate-spin"></div>
@@ -156,10 +186,17 @@ export default function ChatPage() {
         "Why are mutual funds better than FDs?"
     ];
 
-    const totalPortfolioValue = Object.values(portfolio).reduce((acc, curr) => acc + (Number(curr) || 0), 0);
+    const lastMessage = messages[messages.length - 1];
+    const chips = !hasStarted
+        ? suggestedPrompts
+        : followUpsReady && !isTyping && lastMessage && !lastMessage.isUser
+            ? lastMessage.followUps ?? []
+            : [];
+
+    const totalPortfolioValue = Object.values(portfolio ?? {}).reduce((acc, curr) => acc + (Number(curr) || 0), 0);
     const hasPortfolio = totalPortfolioValue > 0;
 
-    const portfolioData = Object.entries(portfolio)
+    const portfolioData = Object.entries(portfolio ?? {})
         .map(([key, value]) => ({
             name: key.replace("_", " ").replace(/\b\w/g, c => c.toUpperCase()),
             value: Number(value) || 0
@@ -175,7 +212,7 @@ export default function ChatPage() {
     };
 
     return (
-        <div className="flex flex-col h-[100dvh] bg-white overflow-hidden pt-[73px]">
+        <div className="flex flex-col h-[100dvh] bg-white overflow-hidden pt-[87px]">
             <div className="fixed top-0 left-0 w-full z-50">
                 <Navbar />
             </div>
@@ -186,6 +223,14 @@ export default function ChatPage() {
                     <div className="p-5 flex-1">
                         <h2 className="text-lg font-bold text-fc-black mb-5">Your Profile</h2>
 
+                        {!profile ? (
+                            <div className="bg-fc-ai-orange-light rounded-xl p-4">
+                                <p className="text-sm font-semibold text-fc-black mb-1">No profile added</p>
+                                <p className="text-xs text-fc-grey leading-relaxed">
+                                    You&apos;re chatting without a profile. Add your details to get explanations tailored to you.
+                                </p>
+                            </div>
+                        ) : (
                         <div className="space-y-5">
                             <div>
                                 <p className="text-[11px] text-fc-grey uppercase tracking-wider font-semibold mb-2">Details</p>
@@ -260,10 +305,17 @@ export default function ChatPage() {
                                 </div>
                             )}
                         </div>
+                        )}
                     </div>
 
-                    {/* Reset button */}
-                    <div className="shrink-0 px-4 py-3">
+                    {/* Edit + Reset buttons */}
+                    <div className="shrink-0 px-4 py-3 space-y-2">
+                        <button
+                            onClick={handleEditProfile}
+                            className="w-full py-2 border border-fc-orange text-fc-orange font-semibold text-xs rounded-lg hover:bg-fc-ai-orange-light transition-colors"
+                        >
+                            {profile ? "Edit Profile" : "Add Your Details"}
+                        </button>
                         <button
                             onClick={handleReset}
                             className="w-full py-2 bg-fc-orange text-white font-semibold text-xs rounded-lg hover:bg-fc-orange-hover transition-colors"
@@ -275,6 +327,22 @@ export default function ChatPage() {
 
                 {/* Main Chat Area */}
                 <main className="flex-1 flex flex-col h-full">
+                    {/* Mobile actions */}
+                    <div className="md:hidden shrink-0 flex justify-between items-center px-4 py-2 border-b border-fc-border">
+                        <button
+                            onClick={handleEditProfile}
+                            className="flex items-center gap-1.5 text-xs font-semibold text-fc-orange"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} className="w-4 h-4">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487z" />
+                            </svg>
+                            {profile ? "Edit Profile" : "Add Your Details"}
+                        </button>
+                        <button onClick={handleReset} className="text-xs font-medium text-fc-grey hover:text-fc-orange">
+                            Reset Session
+                        </button>
+                    </div>
+
                     {/* Chat Messages */}
                     <div className="flex-1 overflow-y-auto px-4 py-8 md:px-6 md:py-10">
                         <div className="max-w-3xl mx-auto space-y-1">
@@ -285,6 +353,7 @@ export default function ChatPage() {
                                     isUser={msg.isUser}
                                     animate={msg.animate}
                                     chart={msg.chart}
+                                    onAnimationComplete={() => setFollowUpsReady(true)}
                                 />
                             ))}
                             {isTyping && <TypingIndicator />}
@@ -295,13 +364,13 @@ export default function ChatPage() {
                     {/* Input Area - flex child, not absolute */}
                     <div className="shrink-0 bg-white px-4 py-3">
                         <div className="max-w-3xl mx-auto flex flex-col">
-                            {!hasStarted && (
+                            {chips.length > 0 && (
                                 <div className="hidden md:flex flex-wrap gap-2 mb-3">
-                                    {suggestedPrompts.map((prompt, idx) => (
+                                    {chips.map((prompt, idx) => (
                                         <button
-                                            key={idx}
+                                            key={`${lastMessage?.id}-${idx}`}
                                             onClick={() => handleSend(prompt)}
-                                            className="px-3 py-1.5 bg-fc-ai-bg text-fc-black text-xs rounded-full hover:bg-fc-border transition-colors whitespace-nowrap"
+                                            className="px-3 py-1.5 bg-fc-ai-bg text-fc-black text-xs rounded-full hover:bg-fc-border transition-colors whitespace-nowrap animate-[fadeInUp_0.3s_ease-out_forwards]"
                                         >
                                             {prompt}
                                         </button>
